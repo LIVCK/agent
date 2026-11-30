@@ -6,7 +6,7 @@ require (
 	github.com/LIVCK/agent/pkg/wire v0.0.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
-	github.com/klauspost/compress v1.20.4
+	github.com/klauspost/compress v1.20.5
 	google.golang.org/protobuf v1.36.12
 )
 
