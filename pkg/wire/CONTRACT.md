@@ -200,7 +200,9 @@ authoritative form, this section is the reference.
 
 - `config_version` is the pull trigger: if it is ahead of the agent's applied
   version, the agent fetches config.
-- `server_time_unix_ms` drives skew logging on the agent.
+- `server_time_unix_ms` drives skew logging on the agent. It is 0 for a batch that
+  carries nothing but `CLOCK_SKEW_DETECTED`: agents up to 0.5.1 would answer it with
+  the next such event. 0 means no comparison.
 - `dropped` counts items dropped in this batch. `drop_reasons` maps a reason
   slug to a count and is present only when non-empty. Slugs: `time_window`,
   `unknown_key`, `cardinality`, `ip_meta`, `sanity`, `event_schema`,

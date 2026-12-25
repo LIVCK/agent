@@ -39,6 +39,15 @@ const (
 	maxRespBody = 64 * 1024
 	// skewEventThreshold raises clock_skew_detected.
 	skewEventThreshold = 30 * time.Second
+	// skewClearThreshold ends an episode. It sits well below the raising threshold
+	// so a clock hovering around 30s stays one episode instead of many.
+	skewClearThreshold = 15 * time.Second
+	// skewChange is how far the skew has to move within an episode to be worth
+	// another event: the server shows the last value it was told.
+	skewChange = 30 * time.Second
+	// skewMinGap and skewRepeat bound the events of a clock that stays wrong.
+	skewMinGap = time.Hour
+	skewRepeat = 24 * time.Hour
 	// idleTick is the fallback wake cadence when nothing signalled the sender.
 	idleTick = 1 * time.Second
 )
@@ -158,6 +167,13 @@ type Sender struct {
 	// skewWarned dedupes the 422 clock-skew alarm to one event per skew episode
 	// (reset by the next accepted batch).
 	skewWarned bool
+	// skewReported is the skew last raised on the 202 path, skewReportedAt when that
+	// was (zero = never) and skewOngoing whether that episode still lasts. Every
+	// event travels in a batch whose 202 leads back into checkSkew, so without this
+	// memory one event begets the next for as long as the clock is wrong.
+	skewReported   time.Duration
+	skewReportedAt time.Time
+	skewOngoing    bool
 
 	// mu guards the host profile, which is the one piece of sender state a second
 	// goroutine writes: the collect loop calls SetMeta after re-reading the host
@@ -375,20 +391,36 @@ func (s *Sender) onAccepted(p *pending, resp response) {
 	}
 }
 
+// checkSkew raises clock_skew_detected when an episode begins, when the skew has
+// moved noticeably since, and once a day while it lasts.
 func (s *Sender) checkSkew(serverTimeMs int64) {
-	skew := s.opt.Clock.Now().Sub(time.UnixMilli(serverTimeMs))
-	abs := skew
-	if abs < 0 {
-		abs = -abs
+	now := s.opt.Clock.Now()
+	skew := now.Sub(time.UnixMilli(serverTimeMs))
+	if skew.Abs() <= skewClearThreshold {
+		s.skewOngoing = false
 	}
-	if abs > skewEventThreshold {
-		s.log.Warn("clock skew against server", "skew_ms", skew.Milliseconds())
-		if s.opt.Emitter != nil {
-			s.opt.Emitter.Emit(wire.EventType_EVENT_TYPE_CLOCK_SKEW_DETECTED, map[string]string{
-				"skew_ms": strconv.FormatInt(skew.Milliseconds(), 10),
-			})
-		}
+	if skew.Abs() <= skewEventThreshold || !s.skewIsNews(skew, now) {
+		return
 	}
+	s.skewReported, s.skewReportedAt, s.skewOngoing = skew, now, true
+	s.log.Warn("clock skew against server", "skew_ms", skew.Milliseconds())
+	if s.opt.Emitter != nil {
+		s.opt.Emitter.Emit(wire.EventType_EVENT_TYPE_CLOCK_SKEW_DETECTED, map[string]string{
+			"skew_ms": strconv.FormatInt(skew.Milliseconds(), 10),
+		})
+	}
+}
+
+func (s *Sender) skewIsNews(skew time.Duration, now time.Time) bool {
+	if s.skewReportedAt.IsZero() {
+		return true
+	}
+	// Abs: a clock that was set back must not silence the event until it caught up.
+	since := now.Sub(s.skewReportedAt).Abs()
+	if since < skewMinGap {
+		return false
+	}
+	return !s.skewOngoing || since >= skewRepeat || (skew-s.skewReported).Abs() >= skewChange
 }
 
 // buildPending pulls the newest reports and oldest events into a batch. It

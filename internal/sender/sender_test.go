@@ -381,3 +381,54 @@ func TestSenderMetaRidesUntilAccepted(t *testing.T) {
 		t.Fatalf("meta must stop riding after a 202 confirmed it, got %+v", batches[2].Reports[0].Meta)
 	}
 }
+
+// The event itself travels in a batch, and the 202 for that batch leads back into the
+// check. A clock that stays wrong must not keep the two going.
+func TestClockSkewEventDoesNotBegetTheNext(t *testing.T) {
+	skewed := (int64(1_700_000_000) - 120) * 1000
+	f := newFixture(t, []int{202},
+		[]string{`{"status":"ok","config_version":1,"server_time_unix_ms":` + itoaTest(skewed) + `}`})
+	f.sender.opt.Emitter = f.events
+	addReport(f.ring, f.clock.Now().UnixMilli())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go f.sender.Run(ctx)
+
+	waitFor(t, func() bool { return f.server.count() >= 2 }, "report and event delivered")
+	time.Sleep(300 * time.Millisecond)
+	if n := f.server.count(); n != 2 {
+		t.Fatalf("%d requests for one report and one event", n)
+	}
+}
+
+func TestClockSkewIsRaisedOncePerEpisode(t *testing.T) {
+	type step struct {
+		after time.Duration
+		skew  time.Duration
+		want  bool
+	}
+	for name, steps := range map[string][]step{
+		"stays wrong":            {{0, 45 * time.Second, true}, {time.Minute, 45 * time.Second, false}, {2 * time.Hour, 46 * time.Second, false}, {22 * time.Hour, 45 * time.Second, true}},
+		"drifts further":         {{0, 31 * time.Second, true}, {30 * time.Minute, 90 * time.Second, false}, {31 * time.Minute, 90 * time.Second, true}},
+		"hovers at the limit":    {{0, 31 * time.Second, true}, {2 * time.Hour, 29 * time.Second, false}, {time.Minute, 31 * time.Second, false}},
+		"fixed and wrong again":  {{0, 40 * time.Second, true}, {time.Hour, 0, false}, {time.Hour, 40 * time.Second, true}},
+		"jumps with every batch": {{0, 200 * time.Second, true}, {time.Minute, 0, false}, {time.Minute, -200 * time.Second, false}, {time.Minute, 0, false}, {time.Minute, 200 * time.Second, false}},
+		"runs behind":            {{0, -45 * time.Second, true}, {time.Minute, -45 * time.Second, false}},
+		"right":                  {{0, 0, false}, {time.Hour, 29 * time.Second, false}},
+		"set back by a week":     {{0, 45 * time.Second, true}, {-7 * 24 * time.Hour, 45 * time.Second, true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, nil, nil)
+			f.sender.opt.Emitter = f.events
+			for i, s := range steps {
+				f.clock.Advance(s.after)
+				before := f.events.Len()
+				f.sender.checkSkew(f.clock.Now().Add(-s.skew).UnixMilli())
+				if got := f.events.Len() > before; got != s.want {
+					t.Errorf("step %d: raised %v", i, got)
+				}
+			}
+		})
+	}
+}
